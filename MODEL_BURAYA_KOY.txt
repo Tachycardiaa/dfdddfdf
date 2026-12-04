@@ -1,0 +1,6 @@
+Bu klasore model dosyanizi koyun:
+    best.pt
+
+Dosyayi yeniden egitmen veya ONNX'e donusturmen GEREKMIYOR.
+EXE Python kurmadan acilabilir; model yine de gerekli.
+Bu model GitHub'a yuklenmez.
