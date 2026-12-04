@@ -1,4 +1,4 @@
-"""SurgicalCount live webcam pilot v1.1. One gauze presented at a time.
+"""SurgicalCount live webcam pilot v1.2 (camera backend diagnosis). One gauze presented at a time.
 
 This is a non-clinical research demonstration, not a validated surgical count.
 """
@@ -60,10 +60,53 @@ def inside_scan_area(box: tuple[int, int, int, int], w: int, h: int) -> bool:
     return 0.12 * w <= x <= 0.88 * w and 0.16 * h <= y <= 0.88 * h
 
 
+def is_black_frame(frame) -> bool:
+    """A camera can return a successful read() but still supply an all-black image."""
+    return frame is None or frame.size == 0 or (sum(cv2.mean(frame)[:3]) / 3.0) < 3.0
+
+
+def open_camera(camera_id: int, backend: str, width: int, height: int):
+    """Prefer Windows Media Foundation, validate *actual frames*, then try DirectShow."""
+    modes = {
+        "msmf": cv2.CAP_MSMF,
+        "dshow": cv2.CAP_DSHOW,
+    }
+    order = ["msmf", "dshow"] if backend == "auto" else [backend]
+    for name in order:
+        print(f"Kamera deneniyor: ID={camera_id}, surucu={name.upper()}...", flush=True)
+        cap = cv2.VideoCapture(camera_id, modes[name])
+        if not cap.isOpened():
+            cap.release()
+            print(f"  {name.upper()}: kamera acilamadi")
+            continue
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        # CAP_PROP_BUFFERSIZE is not supported by every camera driver.
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
+        for attempt in range(15):
+            ok, frame = cap.read()
+            if ok and not is_black_frame(frame):
+                mean_pixel = sum(cv2.mean(frame)[:3]) / 3.0
+                print(f"  Kamera OK: {name.upper()}, {frame.shape[1]}x{frame.shape[0]}, ortalama piksel {mean_pixel:.1f}")
+                return cap, frame, name
+            time.sleep(0.04)
+        cap.release()
+        print(f"  {name.upper()}: kullanilabilir goruntu yok (bos/siyah kareler)")
+    raise RuntimeError(
+        "Kamera goruntusu alinamadi. Windows Kamera uygulamasini kontrol edin; "
+        "--camera 1 veya --backend dshow/msmf ile deneyin."
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SurgicalCount - PC live webcam pilot")
     parser.add_argument("--model", default="best.pt", help="Model file, default best.pt")
     parser.add_argument("--camera", type=int, default=0, help="Camera ID, usually 0 or 1")
+    parser.add_argument("--backend", choices=["auto", "msmf", "dshow"], default="auto",
+                        help="Windows camera interface: auto first tries MSMF, then DSHOW")
     parser.add_argument("--conf", type=float, default=0.75, help="Detection confidence threshold (higher = fewer detections)")
     parser.add_argument("--imgsz", type=int, default=640, help="YOLO inference size (416/512/640)")
     parser.add_argument("--cooldown", type=float, default=2.0, help="Minimum seconds between counts")
@@ -111,25 +154,21 @@ def main() -> None:
     print("Model yukleniyor:", model_path)
     print("Cihaz:", "NVIDIA GPU" if device != "cpu" else "CPU")
     model = YOLO(str(model_path))
-    # CAP_DSHOW can avoid camera startup issues on some Windows notebooks.
-    if sys.platform == "win32":
-        cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            cap.release()
-            cap = cv2.VideoCapture(args.camera)
-    else:
-        cap = cv2.VideoCapture(args.camera)
-
-    if not cap.isOpened():
-        print("HATA: Kamera acilamadi. --camera 1 deneyin veya baska kamera uygulamalarini kapatin.")
+    # Windows OpenCV sometimes reports success while returning only black frames.
+    # Test the actual frames, and fall back to another Windows camera backend.
+    try:
+        cap, first_frame, active_backend = open_camera(
+            args.camera, args.backend, args.width, args.height)
+    except RuntimeError as exc:
+        print("HATA:", exc)
         raise SystemExit(2)
-
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    pending_frame = first_frame
+    alternate_retried = False
+    black_streak = 0
 
     print("\nTUSLAR: Q/ESC=Kapat | S=Ham kare kaydet | +=Sayac +1 | -=Sayac -1 | R=Sifirla | P=Duraklat")
     print("YUKARI OK = Daha HASSAS (esik azalir); ASAGI OK = Daha SECICI (esik artar)")
+    print(f"KAMERA: ID={args.camera}, aktif surucu={active_backend.upper()} (secenek: --backend msmf/dshow)")
     print("C = Sayimi yeniden etkinlestir | Kutu ortasi tarama alaninda olmali")
     print("Not: Kilit suresinden sonra bez kadrajdan cikarilmali. Tek tek okutma icindir.\n")
 
@@ -151,10 +190,32 @@ def main() -> None:
 
     try:
         while True:
-            success, raw = cap.read()
-            if not success:
-                print("Kameradan kare alinamadi.")
+            if pending_frame is not None:
+                raw, success = pending_frame, True
+                pending_frame = None
+            else:
+                success, raw = cap.read()
+
+            if not success or is_black_frame(raw):
+                black_streak += 1
+                if black_streak < 10:
+                    continue
+                if args.backend == "auto" and not alternate_retried:
+                    print("UYARI: Kamera goruntusu siyahlasiyor, alternatif surucu deneniyor...")
+                    cap.release()
+                    alternative = "dshow" if active_backend == "msmf" else "msmf"
+                    alternate_retried = True
+                    try:
+                        cap, pending_frame, active_backend = open_camera(
+                            args.camera, alternative, args.width, args.height)
+                        black_streak = 0
+                        continue
+                    except RuntimeError as exc:
+                        print("HATA:", exc)
+                        break
+                print("HATA: Kameradan goruntu gelmiyor. Windows Kamera uygulamasini kontrol edin.")
                 break
+            black_streak = 0
 
             t = time.monotonic()
             dt = max(t - last_loop_at, 1e-6)
