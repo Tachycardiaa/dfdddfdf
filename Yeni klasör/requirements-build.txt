@@ -1,0 +1,6 @@
+# Bu paketler sadece GitHub Actions Windows derleme ortaminda kurulur.
+# CPU PyTorch, workflow icinde onceden kurulur.
+numpy==1.26.4
+opencv-python==4.10.0.84
+ultralytics==8.4.226
+pyinstaller>=6.10,<7
